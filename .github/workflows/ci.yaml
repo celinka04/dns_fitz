@@ -1,0 +1,130 @@
+name: CI - Serwer DNS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/dns_fitz
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sprawdzenie podbicia numeru seryjnego SOA przy zmianie strefy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          else
+            BASE_SHA="$BEFORE_SHA"
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            if git rev-parse HEAD~1 >/dev/null 2>&1; then
+              BASE_SHA="$(git rev-parse HEAD~1)"
+            else
+              echo "Brak poprzedniego commita - pomijam porownanie numeru SOA."
+              exit 0
+            fi
+          fi
+
+          extract_serial() {
+            python3 - <<'PY'
+          import re, sys
+          lines = [line.split(";", 1)[0] for line in sys.stdin.read().splitlines()]
+          text = " ".join(lines)
+          m = re.search(r"\bSOA\s+\S+\s+\S+\s*\(?\s*(\d+)\b", text, re.IGNORECASE)
+          if not m:
+              sys.exit(1)
+          print(m.group(1))
+          PY
+          }
+
+          CHANGED="$(git diff --name-only "$BASE_SHA" HEAD)"
+          for ZONE_FILE in bind-config/db.fitz.lan bind-config/db.60.168.192; do
+            if ! grep -Fxq "$ZONE_FILE" <<< "$CHANGED"; then
+              echo "Brak zmian w $ZONE_FILE."
+              continue
+            fi
+
+            if ! git cat-file -e "${BASE_SHA}:${ZONE_FILE}" 2>/dev/null; then
+              echo "Nowy plik strefy $ZONE_FILE - pomijam porownanie."
+              continue
+            fi
+
+            OLD_SERIAL="$(git show "${BASE_SHA}:${ZONE_FILE}" | extract_serial)"
+            NEW_SERIAL="$(extract_serial < "$ZONE_FILE")"
+            echo "$ZONE_FILE: SOA $OLD_SERIAL -> $NEW_SERIAL"
+
+            if [ "$NEW_SERIAL" -le "$OLD_SERIAL" ]; then
+              echo "BLAD: Zmieniono $ZONE_FILE bez zwiekszenia numeru seryjnego SOA ($OLD_SERIAL -> $NEW_SERIAL)."
+              exit 1
+            fi
+          done
+
+      - name: Wyznaczenie niezmiennego tagu obrazu
+        id: meta
+        run: |
+          TAG="b${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Tag obrazu: $TAG"
+
+      - name: Budowa obrazu Docker
+        run: docker build -t "${IMAGE_NAME}:${{ steps.meta.outputs.tag }}" .
+
+      - name: Walidacja konfiguracji i stref BIND 9
+        run: |
+          IMG="${IMAGE_NAME}:${{ steps.meta.outputs.tag }}"
+          docker run --rm "$IMG" named-checkconf /etc/bind/named.conf
+          docker run --rm "$IMG" named-checkzone fitz.lan /etc/bind/db.fitz.lan
+          docker run --rm "$IMG" named-checkzone 60.168.192.in-addr.arpa /etc/bind/db.60.168.192
+
+      - name: Test uruchomionego kontenera (dig)
+        run: |
+          set -euo pipefail
+          IMG="${IMAGE_NAME}:${{ steps.meta.outputs.tag }}"
+          EXPECTED_SERIAL="$(docker run --rm "$IMG" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+
+          docker run -d --name dns-smoke "$IMG"
+          trap 'docker rm -f dns-smoke >/dev/null 2>&1 || true' EXIT
+
+          LIVE_SERIAL=""
+          for i in 1 2 3 4 5; do
+            LIVE_SERIAL="$(docker exec dns-smoke dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 2
+          done
+
+          WWW="$(docker exec dns-smoke dig @127.0.0.1 www.fitz.lan +short)"
+          PTR="$(docker exec dns-smoke dig @127.0.0.1 -x 192.168.60.13 +short)"
+
+          echo "www.fitz.lan -> $WWW"
+          echo "PTR 192.168.60.13 -> $PTR"
+          echo "SOA: oczek=$EXPECTED_SERIAL, live=$LIVE_SERIAL"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$PTR" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
+
+      - name: Logowanie do Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publikacja obrazu w Docker Hub (bez latest)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker push "${IMAGE_NAME}:${{ steps.meta.outputs.tag }}"

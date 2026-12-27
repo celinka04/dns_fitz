@@ -1,0 +1,119 @@
+name: CD - Wdrozenie DNS
+
+on:
+  workflow_run:
+    workflows: ["CI - Serwer DNS"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy-test:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: self-hosted
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_fitz
+      RUN_NUM: ${{ github.event.workflow_run.run_number }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      TARGET_IP: 192.168.60.12
+      TARGET_USER: deploy
+    steps:
+      - name: Pobranie docker-compose.yml dla przetestowanego commita
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Wdrozenie i weryfikacja na TEST
+        run: |
+          set -euo pipefail
+          TAG="b${RUN_NUM}-${HEAD_SHA:0:7}"
+          echo "Wdrazam ${OBRAZ}:${TAG} na TEST (${TARGET_IP})"
+
+          SSH_OPTS=(-i "$HOME/.ssh/id_ed25519_deploy" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+          ssh "${SSH_OPTS[@]}" "${TARGET_USER}@${TARGET_IP}" "mkdir -p ~/dns_fitz"
+          scp "${SSH_OPTS[@]}" docker-compose.yml "${TARGET_USER}@${TARGET_IP}:~/dns_fitz/docker-compose.yml"
+
+          ssh "${SSH_OPTS[@]}" "${TARGET_USER}@${TARGET_IP}" bash -s -- "$OBRAZ" "$TAG" <<'REMOTE'
+          set -euo pipefail
+          OBRAZ="$1"
+          TAG="$2"
+          cd ~/dns_fitz
+
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in 1 2 3 4 5; do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 2
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          PTR="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+
+          echo "www.fitz.lan -> $WWW"
+          echo "PTR 192.168.60.13 -> $PTR"
+          echo "SOA: oczek=$EXPECTED_SERIAL, live=$LIVE_SERIAL"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$PTR" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
+          REMOTE
+
+  deploy-prod:
+    needs: deploy-test
+    runs-on: self-hosted
+    environment: production
+    env:
+      OBRAZ: ${{ secrets.DOCKERHUB_USERNAME }}/dns_fitz
+      RUN_NUM: ${{ github.event.workflow_run.run_number }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      TARGET_IP: 192.168.60.13
+      TARGET_USER: deploy
+    steps:
+      - name: Pobranie docker-compose.yml dla przetestowanego commita
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Wdrozenie i weryfikacja na PROD
+        run: |
+          set -euo pipefail
+          TAG="b${RUN_NUM}-${HEAD_SHA:0:7}"
+          echo "Wdrazam ${OBRAZ}:${TAG} na PROD (${TARGET_IP})"
+
+          SSH_OPTS=(-i "$HOME/.ssh/id_ed25519_deploy" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+          ssh "${SSH_OPTS[@]}" "${TARGET_USER}@${TARGET_IP}" "mkdir -p ~/dns_fitz"
+          scp "${SSH_OPTS[@]}" docker-compose.yml "${TARGET_USER}@${TARGET_IP}:~/dns_fitz/docker-compose.yml"
+
+          ssh "${SSH_OPTS[@]}" "${TARGET_USER}@${TARGET_IP}" bash -s -- "$OBRAZ" "$TAG" <<'REMOTE'
+          set -euo pipefail
+          OBRAZ="$1"
+          TAG="$2"
+          cd ~/dns_fitz
+
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in 1 2 3 4 5; do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 2
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          PTR="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+
+          echo "www.fitz.lan -> $WWW"
+          echo "PTR 192.168.60.13 -> $PTR"
+          echo "SOA: oczek=$EXPECTED_SERIAL, live=$LIVE_SERIAL"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$PTR" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
+          REMOTE
