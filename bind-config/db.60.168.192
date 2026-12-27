@@ -1,0 +1,19 @@
+; Strefa odwrotna 60.168.192.in-addr.arpa (sieć 192.168.60.0/24)
+;
+; UWAGA: przy KAŻDEJ zmianie tego pliku należy zwiększyć numer seryjny (Serial)!
+$TTL 300
+@   IN  SOA ns1.fitz.lan. admin.fitz.lan. (
+            2026122701 ; Serial
+            3600       ; Refresh
+            600        ; Retry
+            604800     ; Expire
+            60 )       ; Negative Cache TTL
+;
+@                   IN  NS      ns1.fitz.lan.
+;
+; Ostatni oktet adresu IP -> nazwa hosta
+10	IN  PTR     jenkins.fitz.lan.
+11	IN  PTR     agent.fitz.lan.
+12	IN  PTR     test.fitz.lan.
+13	IN  PTR     prod.fitz.lan.
+14	IN  PTR     agh.fitz.lan.
