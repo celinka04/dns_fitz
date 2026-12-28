@@ -1,0 +1,155 @@
+name: DNS Wdrozenie Istniejacego Obrazu
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Istniejacy tag unikalny obrazu z Docker Hub (np. b1-da094ce)"
+        required: true
+        type: string
+      srodowisko:
+        description: "Docelowe srodowisko"
+        required: true
+        default: "Testowe"
+        type: choice
+        options:
+          - Testowe
+          - Produkcyjne
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-test-manual:
+    name: Reczne wdrozenie na TEST
+    if: inputs.srodowisko == 'Testowe'
+    runs-on: [self-hosted, test_fitz]
+    environment: Testowe
+    concurrency:
+      group: deploy-test
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ vars.DOCKERHUB_USERNAME }}/dns_fitz
+      TAG: ${{ inputs.tag }}
+      ADRES_IP: ${{ vars.ADRES_IP }}
+    steps:
+      - name: Pobranie docker-compose.yml
+        uses: actions/checkout@v4
+
+      - name: Walidacja tagu i sprawdzenie istnienia obrazu
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^[bt][0-9]+-[0-9a-f]{7,40}$ ]]; then
+            echo "BLAD: Nieprawidlowy format tagu '$TAG'. Wymagany tag unikalny (np. b1-da094ce)."
+            exit 1
+          fi
+          docker manifest inspect "${OBRAZ}:${TAG}" >/dev/null || {
+            echo "BLAD: Obraz ${OBRAZ}:${TAG} nie istnieje w Docker Hub."
+            exit 1
+          }
+          echo "OK: Obraz ${OBRAZ}:${TAG} istnieje w Docker Hub."
+
+      - name: Wdrozenie istniejacego obrazu na TEST
+        run: |
+          set -euo pipefail
+          mkdir -p ~/dns_fitz
+          cp docker-compose.yml ~/dns_fitz/docker-compose.yml
+          cd ~/dns_fitz
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+      - name: Test po wdrozeniu na TEST (A, PTR, SOA)
+        run: |
+          set -euo pipefail
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in $(seq 1 10); do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 1
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          WWW_TEST="$(docker exec serwer-dns dig @127.0.0.1 www-test.fitz.lan +short)"
+          PTR_PROD="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+          PTR_TEST="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.12 +short)"
+
+          echo "TEST (${ADRES_IP}) - reczne wdrozenie ${OBRAZ}:${TAG}:"
+          echo "www.fitz.lan        -> $WWW (oczek. 192.168.60.13)"
+          echo "www-test.fitz.lan   -> $WWW_TEST (oczek. 192.168.60.12)"
+          echo "PTR 192.168.60.13   -> $PTR_PROD (oczek. prod.fitz.lan.)"
+          echo "PTR 192.168.60.12   -> $PTR_TEST (oczek. test.fitz.lan.)"
+          echo "SOA fitz.lan        -> $LIVE_SERIAL (oczek. $EXPECTED_SERIAL)"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$WWW_TEST" = "192.168.60.12" ] || { echo "BLAD rekordu A dla www-test.fitz.lan"; exit 1; }
+          [ "$PTR_PROD" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$PTR_TEST" = "test.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.12"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
+
+  deploy-prod-manual:
+    name: Reczne wdrozenie na PROD
+    if: inputs.srodowisko == 'Produkcyjne'
+    runs-on: [self-hosted, prod_fitz]
+    environment: Produkcyjne
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ vars.DOCKERHUB_USERNAME }}/dns_fitz
+      TAG: ${{ inputs.tag }}
+      ADRES_IP: ${{ vars.ADRES_IP }}
+    steps:
+      - name: Pobranie docker-compose.yml
+        uses: actions/checkout@v4
+
+      - name: Walidacja tagu i sprawdzenie istnienia obrazu
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^b[0-9]+-[0-9a-f]{7,40}$ ]]; then
+            echo "BLAD: Na PROD mozna wdrozyc wylacznie obraz z tagiem b<nr>-<sha>, ktory wczesniej przeszedl TEST (podano: '$TAG')."
+            exit 1
+          fi
+          docker manifest inspect "${OBRAZ}:${TAG}" >/dev/null || {
+            echo "BLAD: Obraz ${OBRAZ}:${TAG} nie istnieje w Docker Hub."
+            exit 1
+          }
+          echo "OK: Obraz ${OBRAZ}:${TAG} istnieje w Docker Hub."
+
+      - name: Wdrozenie istniejacego obrazu na PROD
+        run: |
+          set -euo pipefail
+          mkdir -p ~/dns_fitz
+          cp docker-compose.yml ~/dns_fitz/docker-compose.yml
+          cd ~/dns_fitz
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+      - name: Test po wdrozeniu na PROD (A, PTR, SOA)
+        run: |
+          set -euo pipefail
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in $(seq 1 10); do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 1
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          WWW_TEST="$(docker exec serwer-dns dig @127.0.0.1 www-test.fitz.lan +short)"
+          PTR_PROD="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+          PTR_TEST="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.12 +short)"
+
+          echo "PROD (${ADRES_IP}) - reczne wdrozenie ${OBRAZ}:${TAG}:"
+          echo "www.fitz.lan        -> $WWW (oczek. 192.168.60.13)"
+          echo "www-test.fitz.lan   -> $WWW_TEST (oczek. 192.168.60.12)"
+          echo "PTR 192.168.60.13   -> $PTR_PROD (oczek. prod.fitz.lan.)"
+          echo "PTR 192.168.60.12   -> $PTR_TEST (oczek. test.fitz.lan.)"
+          echo "SOA fitz.lan        -> $LIVE_SERIAL (oczek. $EXPECTED_SERIAL)"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$WWW_TEST" = "192.168.60.12" ] || { echo "BLAD rekordu A dla www-test.fitz.lan"; exit 1; }
+          [ "$PTR_PROD" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$PTR_TEST" = "test.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.12"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }

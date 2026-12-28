@@ -1,0 +1,368 @@
+name: DNS CI/CD
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'bind-config/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check-soa:
+    name: Kontrola numeru seryjnego SOA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobranie repozytorium z pelna historia
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Porownanie numeru seryjnego SOA
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            echo "Harmonogram - pomijam kontrole numeru seryjnego SOA."
+            exit 0
+          fi
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "Wypchniecie tagu Git - pomijam kontrole numeru seryjnego SOA."
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            CMP_REF="origin/$BASE_REF"
+            echo "Tryb pull_request - porownuje z galezia $BASE_REF ($CMP_REF)."
+          else
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              echo "Pierwszy push nowej galezi - pomijam kontrole numeru seryjnego SOA."
+              exit 0
+            fi
+            if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "Poprzedni commit $BEFORE_SHA niedostepny - pomijam kontrole numeru SOA."
+              exit 0
+            fi
+            CMP_REF="$BEFORE_SHA"
+            echo "Tryb push - porownuje z poprzednim commitem ($CMP_REF)."
+          fi
+
+          extract_serial() {
+            python3 -c 'import re,sys; t=" ".join(l.split(";",1)[0] for l in sys.stdin); m=re.search(r"\bSOA\s+\S+\s+\S+\s*\(?\s*(\d+)\b",t,re.I); print(m.group(1)) if m else sys.exit(1)'
+          }
+
+          CHANGED="$(git diff --name-only "$CMP_REF" HEAD)"
+          FAILED=0
+
+          while IFS= read -r ZONE_FILE; do
+            if ! grep -Fxq "$ZONE_FILE" <<< "$CHANGED"; then
+              echo "Brak zmian w $ZONE_FILE - pomijam."
+              continue
+            fi
+
+            if ! git cat-file -e "${CMP_REF}:${ZONE_FILE}" 2>/dev/null; then
+              echo "Nowy plik strefy $ZONE_FILE - pomijam porownanie."
+              continue
+            fi
+
+            OLD_SERIAL="$(git show "${CMP_REF}:${ZONE_FILE}" | extract_serial)"
+            NEW_SERIAL="$(extract_serial < "$ZONE_FILE")"
+            echo "$ZONE_FILE: SOA przed=$OLD_SERIAL, po=$NEW_SERIAL"
+
+            if [ "$NEW_SERIAL" -le "$OLD_SERIAL" ]; then
+              echo "BLAD: Zmieniono $ZONE_FILE bez zwiekszenia numeru seryjnego SOA ($OLD_SERIAL -> $NEW_SERIAL)."
+              FAILED=1
+            fi
+          done < <(find bind-config -maxdepth 1 -type f -name 'db.*' | sort)
+
+          exit "$FAILED"
+
+  lint-dockerfile:
+    name: Analiza Dockerfile (hadolint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Uruchomienie hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+          verbose: true
+
+      - name: Podsumowanie analizy
+        run: echo "Analiza Dockerfile (hadolint) zakonczona bez ostrzezen i bledow."
+
+  dns-checks:
+    name: Testy BIND (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: named-checkconf
+            cmd: named-checkconf /etc/bind/named.conf
+          - label: zone-fitz.lan
+            cmd: named-checkzone fitz.lan /etc/bind/db.fitz.lan
+          - label: zone-60.168.192
+            cmd: named-checkzone 60.168.192.in-addr.arpa /etc/bind/db.60.168.192
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+
+      - name: Budowa tymczasowego obrazu do walidacji
+        run: docker build -t dns-ci:check .
+
+      - name: Wykonanie ${{ matrix.label }}
+        run: docker run --rm dns-ci:check ${{ matrix.cmd }}
+
+  build-and-push:
+    name: Budowanie i publikacja obrazu
+    needs: [check-soa, lint-dockerfile, dns-checks]
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')) ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.unique_tag }}
+    env:
+      IMAGE_NAME: ${{ vars.DOCKERHUB_USERNAME }}/dns_fitz
+    steps:
+      - name: Pobranie repozytorium
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sprawdzenie czy tag wersji nalezy do galezi main
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "BLAD: Tag wersji $GITHUB_REF_NAME nie wskazuje na commit z galezi main."
+            exit 1
+          fi
+          echo "OK: Commit tagu $GITHUB_REF_NAME nalezy do galezi main."
+
+      - name: Wyznaczenie tagow obrazu
+        id: meta
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            UNIQUE_TAG="t${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+            SEMVER="${GITHUB_REF_NAME#v}"
+            echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE_NAME}:${UNIQUE_TAG}"
+              echo "${IMAGE_NAME}:${SEMVER}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            UNIQUE_TAG="b${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+            echo "semver=" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE_NAME}:${UNIQUE_TAG}"
+              echo "${IMAGE_NAME}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "unique_tag=${UNIQUE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Wyznaczono obraz: ${IMAGE_NAME}:${UNIQUE_TAG}"
+
+      - name: Logowanie do Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Konfiguracja Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Sprawdzenie istniejacych tagow (ochrona przed nadpisaniem)
+        id: check_img
+        run: |
+          set -euo pipefail
+          UNIQUE_REF="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.unique_tag }}"
+          SEMVER="${{ steps.meta.outputs.semver }}"
+
+          if [ -n "$SEMVER" ]; then
+            SEMVER_REF="${{ steps.meta.outputs.image }}:${SEMVER}"
+            if docker buildx imagetools inspect "$SEMVER_REF" >/dev/null 2>&1; then
+              echo "BLAD: Wersja semantyczna ${SEMVER_REF} juz istnieje w Docker Hub - ponowna publikacja jest niedozwolona."
+              exit 1
+            fi
+          fi
+
+          if docker buildx imagetools inspect "$UNIQUE_REF" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Obraz ${UNIQUE_REF} juz istnieje - pomijam budowanie i ponowna publikacje (bezpieczny re-run)."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Obraz ${UNIQUE_REF} nie istnieje - rozpoczynam budowanie."
+          fi
+
+      - name: Budowanie i publikacja z cache (push / tag)
+        if: steps.check_img.outputs.exists == 'false' && github.event_name != 'schedule'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          pull: false
+          no-cache: false
+
+      - name: Budowanie i publikacja bez cache (harmonogram - poprawki bezpieczenstwa)
+        if: steps.check_img.outputs.exists == 'false' && github.event_name == 'schedule'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          pull: true
+          no-cache: true
+
+      - name: Podsumowanie przekazanych outputs
+        run: |
+          echo "Przekazywany obraz (outputs.image): ${{ steps.meta.outputs.image }}"
+          echo "Przekazywany tag (outputs.tag): ${{ steps.meta.outputs.unique_tag }}"
+
+  deploy-test:
+    name: Wdrozenie i test na TEST
+    needs: build-and-push
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
+    runs-on: [self-hosted, test_fitz]
+    environment: Testowe
+    concurrency:
+      group: deploy-test
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ needs.build-and-push.outputs.image }}
+      TAG: ${{ needs.build-and-push.outputs.tag }}
+      ADRES_IP: ${{ vars.ADRES_IP }}
+    steps:
+      - name: Pobranie docker-compose.yml
+        uses: actions/checkout@v4
+
+      - name: Wdrozenie na TEST
+        run: |
+          set -euo pipefail
+          [ -n "$OBRAZ" ] && [ -n "$TAG" ] || { echo "BLAD: Brak zmiennej OBRAZ lub TAG z outputs."; exit 1; }
+          echo "Wdrazam ${OBRAZ}:${TAG} na TEST (ADRES_IP=${ADRES_IP})"
+          mkdir -p ~/dns_fitz
+          cp docker-compose.yml ~/dns_fitz/docker-compose.yml
+          cd ~/dns_fitz
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+      - name: Test po wdrozeniu na TEST (A, PTR, SOA)
+        run: |
+          set -euo pipefail
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in $(seq 1 10); do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 1
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          WWW_TEST="$(docker exec serwer-dns dig @127.0.0.1 www-test.fitz.lan +short)"
+          PTR_PROD="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+          PTR_TEST="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.12 +short)"
+
+          echo "TEST (${ADRES_IP}) - wyniki weryfikacji obrazu ${OBRAZ}:${TAG}:"
+          echo "www.fitz.lan        -> $WWW (oczek. 192.168.60.13)"
+          echo "www-test.fitz.lan   -> $WWW_TEST (oczek. 192.168.60.12)"
+          echo "PTR 192.168.60.13   -> $PTR_PROD (oczek. prod.fitz.lan.)"
+          echo "PTR 192.168.60.12   -> $PTR_TEST (oczek. test.fitz.lan.)"
+          echo "SOA fitz.lan        -> $LIVE_SERIAL (oczek. $EXPECTED_SERIAL)"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$WWW_TEST" = "192.168.60.12" ] || { echo "BLAD rekordu A dla www-test.fitz.lan"; exit 1; }
+          [ "$PTR_PROD" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$PTR_TEST" = "test.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.12"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
+
+  deploy-prod:
+    name: Wdrozenie i test na PROD
+    needs: [build-and-push, deploy-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, prod_fitz]
+    environment: Produkcyjne
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ needs.build-and-push.outputs.image }}
+      TAG: ${{ needs.build-and-push.outputs.tag }}
+      ADRES_IP: ${{ vars.ADRES_IP }}
+    steps:
+      - name: Pobranie docker-compose.yml
+        uses: actions/checkout@v4
+
+      - name: Wdrozenie na PROD
+        run: |
+          set -euo pipefail
+          [ -n "$OBRAZ" ] && [ -n "$TAG" ] || { echo "BLAD: Brak zmiennej OBRAZ lub TAG z outputs."; exit 1; }
+          echo "Wdrazam ${OBRAZ}:${TAG} na PROD (ADRES_IP=${ADRES_IP})"
+          mkdir -p ~/dns_fitz
+          cp docker-compose.yml ~/dns_fitz/docker-compose.yml
+          cd ~/dns_fitz
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose pull
+          OBRAZ="$OBRAZ" TAG="$TAG" docker compose up -d
+
+      - name: Test po wdrozeniu na PROD (A, PTR, SOA)
+        run: |
+          set -euo pipefail
+          EXPECTED_SERIAL="$(docker run --rm "${OBRAZ}:${TAG}" named-checkzone fitz.lan /etc/bind/db.fitz.lan | awk '/loaded serial/ {print $NF}')"
+          LIVE_SERIAL=""
+          for i in $(seq 1 10); do
+            LIVE_SERIAL="$(docker exec serwer-dns dig @127.0.0.1 fitz.lan SOA +short 2>/dev/null | awk '$3 ~ /^[0-9]+$/ {print $3}' || true)"
+            if [ -n "$LIVE_SERIAL" ]; then break; fi
+            sleep 1
+          done
+
+          WWW="$(docker exec serwer-dns dig @127.0.0.1 www.fitz.lan +short)"
+          WWW_TEST="$(docker exec serwer-dns dig @127.0.0.1 www-test.fitz.lan +short)"
+          PTR_PROD="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.13 +short)"
+          PTR_TEST="$(docker exec serwer-dns dig @127.0.0.1 -x 192.168.60.12 +short)"
+
+          echo "PROD (${ADRES_IP}) - wyniki weryfikacji obrazu ${OBRAZ}:${TAG}:"
+          echo "www.fitz.lan        -> $WWW (oczek. 192.168.60.13)"
+          echo "www-test.fitz.lan   -> $WWW_TEST (oczek. 192.168.60.12)"
+          echo "PTR 192.168.60.13   -> $PTR_PROD (oczek. prod.fitz.lan.)"
+          echo "PTR 192.168.60.12   -> $PTR_TEST (oczek. test.fitz.lan.)"
+          echo "SOA fitz.lan        -> $LIVE_SERIAL (oczek. $EXPECTED_SERIAL)"
+
+          [ "$WWW" = "192.168.60.13" ] || { echo "BLAD rekordu A dla www.fitz.lan"; exit 1; }
+          [ "$WWW_TEST" = "192.168.60.12" ] || { echo "BLAD rekordu A dla www-test.fitz.lan"; exit 1; }
+          [ "$PTR_PROD" = "prod.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.13"; exit 1; }
+          [ "$PTR_TEST" = "test.fitz.lan." ] || { echo "BLAD rekordu PTR dla 192.168.60.12"; exit 1; }
+          [ "$LIVE_SERIAL" = "$EXPECTED_SERIAL" ] || { echo "BLAD numeru seryjnego SOA"; exit 1; }
