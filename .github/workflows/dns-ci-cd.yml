@@ -12,7 +12,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '39 13 * * *'
+    - cron: '15 14 * * *'
   workflow_call:
 
 permissions:
