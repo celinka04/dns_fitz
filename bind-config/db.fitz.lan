@@ -9,7 +9,7 @@
 ; który przechowuje odpowiedzi w swojej pamięci podręcznej.
 $TTL 300
 @   IN  SOA ns1.fitz.lan. admin.fitz.lan. (
-            2026122701 ; Serial
+            2026122801 ; Serial
             3600       ; Refresh
             600        ; Retry
             604800     ; Expire
@@ -30,3 +30,4 @@ agh         IN  A       192.168.60.14
 ; Portal firmowy
 www         IN  A       192.168.60.13
 www-test    IN  A       192.168.60.12
+; Test walidacj SOA
