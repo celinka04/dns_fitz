@@ -31,4 +31,5 @@ agh         IN  A       192.168.60.14
 www         IN  A       192.168.60.13
 www-test    IN  A       192.168.60.12
 nowy        IN  A       192.168.60.13
+testsoa     IN  A       192.168.60.13
 ; Test walidacj SOA
